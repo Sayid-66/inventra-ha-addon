@@ -55,6 +55,7 @@ LOCATION_IDS = (
     "01a07107-8803-7073-9ced-53e159c1ed73",
 )
 CLEAR_MODELS = (
+    m.BatchAdjustmentEvent,
     m.Product, m.Barcode, m.Batch, m.PurchaseEvent, m.ConsumptionEvent,
     m.CorrectionEvent, m.RelocationEvent, m.MhdWarningAckState,
     m.ResolverSourceCache, m.ResolutionResult, m.ProcessedOperation, m.BringWatchState,
