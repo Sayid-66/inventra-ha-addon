@@ -19,12 +19,16 @@ class SingleFlight:
     async def run(self, key: str, coro_factory: Callable[[], Awaitable[T]]) -> T:
         existing = self._inflight.get(key)
         if existing is not None:
-            return await existing
+            return await asyncio.shield(existing)
 
         task = asyncio.ensure_future(coro_factory())
         self._inflight[key] = task
-        try:
-            return await task
-        finally:
-            if self._inflight.get(key) is task:
+        def cleanup(completed):
+            if self._inflight.get(key) is completed:
                 del self._inflight[key]
+            # Retrieve failures even if every caller was cancelled.
+            if not completed.cancelled():
+                completed.exception()
+
+        task.add_done_callback(cleanup)
+        return await asyncio.shield(task)
