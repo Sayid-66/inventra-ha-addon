@@ -467,3 +467,24 @@ def test_no_products_or_product_log_is_noop(database):
     original = dump(database)
     confirm(database)
     assert dump(database) == original
+
+
+def test_targeted_reset_removes_batch_adjustments_with_foreign_keys(database):
+    script = SCRIPT.with_name("reset_test_products.py")
+    spec = importlib.util.spec_from_file_location("reset_test_products", script)
+    targeted = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(targeted)
+    with sqlite3.connect(database) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        assert db.execute("PRAGMA foreign_keys").fetchone() == (1,)
+        for product_id, name in targeted.TARGET_PRODUCTS:
+            db.execute("INSERT INTO products (id,name,version) VALUES (?,?,1)", (product_id, name))
+        db.execute("UPDATE batch_adjustment_events SET product_id=?", (targeted.TARGET_IDS[0],))
+        assert db.execute("SELECT count(*) FROM batch_adjustment_events").fetchone() == (1,)
+    report = targeted.reset_database(database, confirm=True)
+    assert "RESET COMMITTED" in report
+    with sqlite3.connect(database) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        assert db.execute("SELECT count(*) FROM batch_adjustment_events").fetchone() == (0,)
+        assert db.execute("PRAGMA foreign_key_check").fetchall() == []
+        assert db.execute("SELECT count(*) FROM products WHERE id='p0'").fetchone() == (1,)

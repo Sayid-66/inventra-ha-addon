@@ -20,7 +20,7 @@ REMOVE_LOCATIONS = (
     "01a07107-8803-7073-9ced-53e159c1ed73",
 )
 COUNTS = {
-    "products": 20, "barcodes": 9, "batches": 16, "purchase_events": 26,
+    "batch_adjustment_events": 1, "products": 20, "barcodes": 9, "batches": 16, "purchase_events": 26,
     "consumption_events": 30, "correction_events": 5, "relocation_events": 1,
     "mhd_warning_ack_state": 1, "resolver_source_cache": 68,
     "resolution_results": 58, "processed_operations": 151, "bring_watch_state": 2,
@@ -33,6 +33,8 @@ def seed_database(path):
     Base.metadata.create_all(engine)
     now = datetime(2026, 1, 1)
     with engine.begin() as db:
+        db.exec_driver_sql("PRAGMA foreign_keys=ON")
+        assert db.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
         db.execute(m.RevisionCounter.__table__.insert(), {"id": 0, "current_revision": 93})
         db.execute(m.Location.__table__.insert(), [
             {"id": id_, "name": name, "normalized_name": name.lower()}
@@ -68,6 +70,10 @@ def seed_database(path):
              "location_id": REMOVE_LOCATIONS[0], "event_timestamp": 1,
              "is_content_tracked": False, "remaining_quantity": 1} for i in range(16)
         ])
+        db.execute(m.BatchAdjustmentEvent.__table__.insert(), {
+            "id": "adjust", "batch_id": "b0", "product_id": "p0", "timestamp": 2,
+            "user_id": "user", "source": "ANDROID",
+        })
         db.execute(m.Barcode.__table__.insert(), [{"code": f"code{i}", "product_id": "p0"} for i in range(9)])
         db.execute(m.MhdWarningAckState.__table__.insert(), {"id": 0})
         db.execute(m.ResolverSourceCache.__table__.insert(), [
@@ -101,7 +107,7 @@ def database(tmp_path):
 
 def run(path, *args):
     assert SCRIPT.is_file(), "Reset admin script has not been implemented"
-    return subprocess.run([sys.executable, str(SCRIPT), str(path), *args], capture_output=True, text=True)
+    return subprocess.run([sys.executable, str(SCRIPT), str(path), *args], capture_output=True, text=True, timeout=30)
 
 
 def dump(path):
