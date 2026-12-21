@@ -3,7 +3,7 @@
 
 python3 mark_freezer_stock_freezing_unknown.py /data/inventra.db --dry-run --entered-before 2026-10-05T00:00:00+00:00
 python3 mark_freezer_stock_freezing_unknown.py /data/inventra.db --confirm --entered-before 2026-10-05T00:00:00+00:00
-No schema creation or migration is performed.
+Requires migration 0014_wp45_event_fields (purchase_events.freeze_state and batch_adjustment_events). No schema creation or migration is performed.
 """
 from __future__ import annotations
 
@@ -23,7 +23,6 @@ from inventra_backend.db.base import configure_engine
 from inventra_backend.db import models as m
 from inventra_backend.revision.change_log import ChangeSet
 from inventra_backend.services.inventory_service import _batch_to_dict
-from inventra_backend.services.location_kind import is_freezer_location_name
 
 
 def parse_cutoff(value: str) -> datetime:
@@ -66,14 +65,23 @@ def mark_database(database: str | Path, *, entered_before: datetime,
 
     try:
         with Session(engine, autoflush=False) as db, db.begin():
-            rows = [row for row in db.execute(
+            rows = db.execute(
                 select(m.Batch, m.Product.name, m.Location.name)
                 .join(m.Product, m.Batch.product_id == m.Product.id)
                 .join(m.Location, m.Batch.location_id == m.Location.id)
-                .where(m.Batch.remaining_quantity > 0, m.Batch.event_timestamp < cutoff_ms,
-                       m.Batch.stored_at.is_not(None), m.Batch.stored_at < cutoff_ms)
+                .where(m.Location.kind == "FREEZER", m.Batch.remaining_quantity > 0, m.Batch.event_timestamp < cutoff_ms,
+                       m.Batch.stored_at.is_not(None), m.Batch.stored_at < cutoff_ms,
+                       ~select(m.PurchaseEvent.id).where(
+                           m.PurchaseEvent.id == m.Batch.purchase_event_id,
+                           m.PurchaseEvent.freeze_state.is_not(None)).exists(),
+                       ~select(m.BatchAdjustmentEvent.id).where(
+                           m.BatchAdjustmentEvent.batch_id == m.Batch.id).exists(),
+                       ~select(m.BatchAdjustmentEvent.id).where(
+                           m.BatchAdjustmentEvent.product_id == m.Batch.product_id,
+                           m.BatchAdjustmentEvent.freeze_state == "FROZEN_BY_ME",
+                           m.BatchAdjustmentEvent.freeze_date == m.Batch.stored_at).exists())
                 .order_by(m.Batch.id)
-            ).all() if is_freezer_location_name(row[2])]
+            ).all()
             lines = ["DRY RUN (read-only)" if dry_run else "UPDATE COMMITTED",
                      "batch id | product name | location | mhd | event time (epoch ms) | old stored_at (epoch ms) | relocated"]
             for batch, product_name, location_name in rows:
@@ -88,6 +96,7 @@ def mark_database(database: str | Path, *, entered_before: datetime,
                     changes = ChangeSet(db)
                     for batch, _product, _location in rows:
                         batch.stored_at = None
+                        batch.freeze_state = "FROZEN_UNKNOWN"
                         db.flush()
                         changes.record("Batch", batch.id, m.ChangeKind.UPDATE, _batch_to_dict(batch))
                     db.flush()

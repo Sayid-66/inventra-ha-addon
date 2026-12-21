@@ -43,20 +43,33 @@ async def _fetch_one_source(config, barcode: str, settings: Settings) -> SourceR
 
 async def _fetch_all_sources(barcode: str, settings: Settings) -> dict[str, SourceResult]:
     """Always all four, in parallel, no early exit (spec §4.1)."""
-    tasks = [_fetch_one_source(config, barcode, settings) for config in ALL_SOURCES]
+    tasks = [asyncio.create_task(_fetch_one_source(config, barcode, settings))
+             for config in ALL_SOURCES]
     try:
-        results = await asyncio.wait_for(
-            asyncio.gather(*tasks, return_exceptions=False),
-            timeout=settings.resolver_global_deadline_seconds,
+        done, pending = await asyncio.wait(
+            tasks, timeout=settings.resolver_global_deadline_seconds,
         )
-    except asyncio.TimeoutError:
-        # Global deadline hit: whatever already-finished results asyncio.gather
-        # would have returned are not recoverable from a timed-out gather, so
-        # treat every source as ERROR for this attempt — no partial credit,
-        # no retry (spec §4.1). Per-source timeouts (shorter than the global
-        # deadline) are expected to make this rare in practice.
-        return {c.source_id: SourceResult(c.source_id, "ERROR", None, error="global_deadline") for c in ALL_SOURCES}
-    return {r.source: r for r in results}
+        results = {}
+        for config, task in zip(ALL_SOURCES, tasks):
+            if task in pending:
+                results[config.source_id] = SourceResult(
+                    config.source_id, "ERROR", None, error="global_deadline",
+                )
+            else:
+                try:
+                    results[config.source_id] = task.result()
+                except Exception as exc:
+                    results[config.source_id] = SourceResult(
+                        config.source_id, "ERROR", None, error=type(exc).__name__,
+                    )
+        return results
+    finally:
+        # Drain cancellation before returning; also clean up on caller cancellation.
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
 
 
 def _merge_all_fields(results: dict[str, SourceResult]) -> dict[str, FieldMergeResult]:

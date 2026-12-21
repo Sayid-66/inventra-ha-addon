@@ -49,6 +49,7 @@ from inventra_backend.services.bring_service import _normalize
 from inventra_backend.services.product_service import _to_dict as product_snapshot
 
 CLEAR_MODELS = (
+    m.BatchAdjustmentEvent,
     m.BringWatchState, m.Batch, m.PurchaseEvent, m.ConsumptionEvent,
     m.CorrectionEvent, m.RelocationEvent, m.Barcode, m.Product,
     m.ResolverSourceCache, m.ResolutionResult, m.MhdWarningAckState,

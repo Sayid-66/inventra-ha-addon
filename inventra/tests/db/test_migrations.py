@@ -15,7 +15,7 @@ def _migrate(db_path):
         [sys.executable, "-m", "alembic", "upgrade", "head"],
         cwd=ADDON_ROOT,
         env={**_inherited_env(), "INVENTRA_DB_PATH": db_path},
-        check=True,
+        check=True, timeout=30,
     )
 
 
@@ -25,14 +25,17 @@ def test_alembic_upgrade_head_creates_all_tables(tmp_path):
         [sys.executable, "-m", "alembic", "upgrade", "head"],
         cwd=ADDON_ROOT,
         env={**_inherited_env(), "INVENTRA_DB_PATH": str(db_path)},
-        check=True,
+        check=True, timeout=30,
     )
     engine = configure_engine(str(db_path))
+    from sqlalchemy import text
+    with engine.connect() as db:
+        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0014_wp45_event_fields"
     tables = set(inspect(engine).get_table_names())
     expected = {
         "products", "barcodes", "locations", "stores", "batches",
         "purchase_events", "consumption_events", "correction_events",
-        "relocation_events", "change_log", "revision_counter", "instance_meta",
+        "relocation_events", "batch_adjustment_events", "change_log", "revision_counter", "instance_meta",
         "processed_operations", "devices", "pairing_codes",
         "mhd_warning_ack_state", "alembic_version",
     }
@@ -69,7 +72,7 @@ def test_0006_migrates_legacy_units_and_preserves_references(tmp_path):
     db_path = str(tmp_path / "legacy-units.db")
     subprocess.run(
         [sys.executable, "-m", "alembic", "upgrade", "0005_product_history"],
-        cwd=ADDON_ROOT, env={**_inherited_env(), "INVENTRA_DB_PATH": db_path}, check=True,
+        cwd=ADDON_ROOT, env={**_inherited_env(), "INVENTRA_DB_PATH": db_path}, check=True, timeout=30,
     )
     with sqlite3.connect(db_path) as db:
         db.execute("PRAGMA foreign_keys=ON")
@@ -114,7 +117,7 @@ def test_0006_empty_products_and_downgrade(tmp_path):
         assert db.execute("PRAGMA foreign_key_check").fetchall() == []
     subprocess.run(
         [sys.executable, "-m", "alembic", "downgrade", "0005_product_history"],
-        cwd=ADDON_ROOT, env={**_inherited_env(), "INVENTRA_DB_PATH": db_path}, check=True,
+        cwd=ADDON_ROOT, env={**_inherited_env(), "INVENTRA_DB_PATH": db_path}, check=True, timeout=30,
     )
     _migrate(db_path)
 
@@ -132,17 +135,16 @@ def test_0005_repairs_product_and_event_tombstones_via_alembic(tmp_path):
     db_path = str(tmp_path / "history.db")
     subprocess.run(
         [sys.executable, "-m", "alembic", "upgrade", "0004_product_resolver_fields"],
-        cwd=ADDON_ROOT, env={**_inherited_env(), "INVENTRA_DB_PATH": db_path}, check=True,
+        cwd=ADDON_ROOT, env={**_inherited_env(), "INVENTRA_DB_PATH": db_path}, check=True, timeout=30,
     )
     engine = configure_engine(db_path)
     with Session(engine) as db:
         from sqlalchemy import text
         db.execute(text("INSERT INTO products (id, name, version, deleted_at) VALUES (:id, :name, :version, :deleted_at)"),
                    {"id": "deleted", "name": "Historical milk", "version": 2, "deleted_at": datetime(2026, 9, 26, 10)})
-        db.add(Location(id="loc", name="Kitchen", normalized_name="kitchen", version=1))
-        db.add(PurchaseEvent(id="purchase", product_id="deleted", timestamp=123,
-                             barcode="123", location_id="loc", quantity=4,
-                             user_id="user", source=Source.ANDROID))
+        db.execute(text("INSERT INTO locations (id,name,normalized_name,version) VALUES ('loc','Kitchen','kitchen',1)"))
+        # Seed the historical schema without using future ORM columns.
+        db.execute(text("INSERT INTO purchase_events (id,product_id,timestamp,barcode,location_id,quantity,user_id,source) VALUES ('purchase','deleted',123,'123','loc',4,'user','ANDROID')"))
         db.flush()
         cs = ChangeSet(db)
         cs.record("Product", "deleted", ChangeKind.DELETE, {"id": "deleted"})
@@ -151,7 +153,7 @@ def test_0005_repairs_product_and_event_tombstones_via_alembic(tmp_path):
     _migrate(db_path)
     with Session(engine) as db:
         rows = db.scalars(select(ChangeLog).order_by(ChangeLog.id)).all()
-        assert [r.change_kind for r in rows] == ["DELETE", "DELETE", "UPDATE", "UPDATE", "UPDATE"]
+        assert [r.change_kind for r in rows] == ["DELETE", "DELETE", "UPDATE", "UPDATE", "UPDATE", "UPDATE", "UPDATE"]
         assert json.loads(rows[2].snapshot)["deletedAt"] == "2026-09-26T10:00:00"
         assert json.loads(rows[3].snapshot)["quantity"] == 4
         assert rows[2].revision == rows[3].revision > rows[1].revision
@@ -160,5 +162,5 @@ def test_0005_repairs_product_and_event_tombstones_via_alembic(tmp_path):
         assert json.loads(rows[4].snapshot)["deletedAt"] == "2026-09-26T10:00:00"
     _migrate(db_path)
     with Session(engine) as db:
-        assert len(db.scalars(select(ChangeLog)).all()) == 5
+        assert len(db.scalars(select(ChangeLog)).all()) == 7
     engine.dispose()

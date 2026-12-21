@@ -27,8 +27,8 @@ def database(tmp_path):
     with Session(engine) as db:
         db.add(m.RevisionCounter(id=0, current_revision=0))
         db.add(m.Product(id="p", name="K\u00e4se"))
-        db.add_all([m.Location(id="f", name="Tiefk\u00fchltruhe", normalized_name="freezer"),
-                    m.Location(id="k", name="K\u00fchlschrank", normalized_name="fridge")])
+        db.add_all([m.Location(id="f", name="Tiefk\u00fchltruhe", normalized_name="freezer", kind="FREEZER"),
+                    m.Location(id="k", name="K\u00fchlschrank", normalized_name="fridge", kind="FRIDGE")])
         db.flush()
         for id_, location, quantity, timestamp, stored_at in [
             ("match1", "f", 2, CUTOFF_MS - 1, CUTOFF_MS - 1),
@@ -81,6 +81,7 @@ def test_confirm_selection_sync_and_repeat_noop(database, monkeypatch):
         assert len(changes) == 2
         assert {row["revision"] for row in changes} == {1}
         assert all(row["entityType"] == "Batch" and row["changeKind"] == "UPDATE"
+                   and row["snapshot"]["freezeState"] == "FROZEN_UNKNOWN"
                    and row["snapshot"]["storedAt"] is None for row in changes)
     engine.dispose()
     before_repeat = database.read_bytes()
@@ -120,3 +121,65 @@ def test_submillisecond_cutoff_applies_equally_to_entry_and_freezing(database):
     after = stored_rows(database)
     matches = {"match1", "match2", "boundary", "frozen_boundary"}
     assert after == {key: None if key in matches else value for key, value in before.items()}
+
+
+def test_selection_uses_kind_instead_of_name(database):
+    with sqlite3.connect(database) as db:
+        db.execute("UPDATE locations SET name='Eisfach' WHERE id='f'")
+        db.execute("UPDATE locations SET name='Gefrierfach' WHERE id='k'")
+    report = marker.mark_database(database, entered_before=CUTOFF, confirm=True)
+    assert "changed: 2" in report
+    rows = stored_rows(database)
+    assert rows["match1"] is None and rows["match2"] is None
+    assert rows["fridge"] == 1000
+
+
+@pytest.mark.parametrize("explicit_purchase", [True, False])
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_explicit_user_freezing_information_is_preserved(database, explicit_purchase, dry_run):
+    engine = create_engine(f"sqlite:///{database}")
+    with Session(engine) as db:
+        if explicit_purchase:
+            db.add(m.PurchaseEvent(id="purchase", product_id="p", location_id="f",
+                timestamp=1000, barcode="123", quantity=3, user_id="test",
+                source=m.Source.ANDROID, freeze_state="FROZEN_BY_ME"))
+            db.flush()
+            db.get(m.Batch, "match2").purchase_event_id = "purchase"
+        else:
+            db.add(m.BatchAdjustmentEvent(id="adjustment", batch_id="match2", product_id="p",
+                timestamp=1000, user_id="test", source=m.Source.ANDROID))
+        db.commit()
+    engine.dispose()
+    before = database.read_bytes()
+    report = marker.mark_database(database, entered_before=CUTOFF, dry_run=dry_run, confirm=not dry_run)
+    assert "Matching batches: 1" in report
+    assert "match2 |" not in report
+    assert stored_rows(database)["match2"] == 2000
+    if dry_run:
+        assert database.read_bytes() == before
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_adjusted_batch_relocated_to_another_freezer_is_preserved(database, dry_run):
+    engine = create_engine(f"sqlite:///{database}")
+    with Session(engine) as db:
+        db.add(m.Location(id="second", name="Second freezer", normalized_name="second", kind="FREEZER"))
+        # The adjustment points to the old batch id; relocation created a new one.
+        db.add(m.BatchAdjustmentEvent(id="adjustment", batch_id="original", product_id="p",
+            timestamp=1000, freeze_state="FROZEN_BY_ME", freeze_date=2000,
+            user_id="test", source=m.Source.ANDROID))
+        db.flush()
+        batch = db.get(m.Batch, "match2")
+        batch.location_id = "second"
+        batch.freeze_state = "FROZEN_BY_ME"
+        db.commit()
+    engine.dispose()
+    before = database.read_bytes()
+    report = marker.mark_database(database, entered_before=CUTOFF, dry_run=dry_run, confirm=not dry_run)
+    assert "Matching batches: 1" in report
+    assert "match2 |" not in report
+    assert stored_rows(database)["match2"] == 2000
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT freeze_state FROM batches WHERE id='match2'").fetchone() == ("FROZEN_BY_ME",)
+    if dry_run:
+        assert database.read_bytes() == before

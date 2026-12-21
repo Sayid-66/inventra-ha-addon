@@ -37,6 +37,7 @@ class Product(Base):
     unit: Mapped[Optional[Unit]] = relationship()
     category: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
     variant: Mapped[Optional[str]] = mapped_column(String(128), nullable=True)
+    shelf_life_rule_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     field_provenance: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     version: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
@@ -53,7 +54,9 @@ class Barcode(Base):
 
 class Location(Base):
     __tablename__ = "locations"
-    __table_args__ = (UniqueConstraint("normalized_name", name="uq_location_normalized_name"),)
+    kind: Mapped[str] = mapped_column(String(16), default="PANTRY", server_default="PANTRY", nullable=False)
+    __table_args__ = (UniqueConstraint("normalized_name", name="uq_location_normalized_name"),
+                      CheckConstraint("kind IN ('FREEZER','FRIDGE','PANTRY')", name="ck_location_kind"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     name: Mapped[str] = mapped_column(String(255))
@@ -81,6 +84,10 @@ class Source(str, enum.Enum):
 
 class Batch(Base):
     __tablename__ = "batches"
+    __table_args__ = (
+        CheckConstraint("freeze_state IN ('FRESH','FROZEN_BY_ME','BOUGHT_FROZEN','FROZEN_UNKNOWN')", name="ck_batch_freeze_state"),
+        CheckConstraint("date_kind IS NULL OR date_kind IN ('BEST_BEFORE','USE_BY')", name="ck_batch_date_kind"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     product_id: Mapped[str] = mapped_column(String(36), ForeignKey("products.id"))
@@ -93,6 +100,9 @@ class Batch(Base):
     location_id: Mapped[str] = mapped_column(String(36), ForeignKey("locations.id"))
     mhd: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
     event_timestamp: Mapped[int] = mapped_column(Integer)
+    freeze_state: Mapped[str] = mapped_column(String(32), default="FRESH", server_default="FRESH", nullable=False)
+    thawed_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    date_kind: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
     stored_at: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     is_content_tracked: Mapped[bool] = mapped_column()
     content_unit_label: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
@@ -118,6 +128,10 @@ class PurchaseEvent(Base):
     source_device_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
     source: Mapped[Source] = mapped_column(String(16))
 
+    freeze_state: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, deferred=True)
+    freeze_date: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, deferred=True)
+    date_kind: Mapped[Optional[str]] = mapped_column(String(16), nullable=True, deferred=True)
+
 
 class ConsumptionEvent(Base):
     __tablename__ = "consumption_events"
@@ -132,6 +146,8 @@ class ConsumptionEvent(Base):
     user_id: Mapped[str] = mapped_column(String(255))
     source_device_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
     source: Mapped[Source] = mapped_column(String(16))
+
+    batch_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True, deferred=True)
 
 
 class CorrectionEvent(Base):
@@ -150,6 +166,8 @@ class CorrectionEvent(Base):
     source_device_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
     source: Mapped[Source] = mapped_column(String(16))
 
+    batch_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True, deferred=True)
+
 
 class RelocationEvent(Base):
     __tablename__ = "relocation_events"
@@ -162,6 +180,24 @@ class RelocationEvent(Base):
     stock_kind: Mapped[str] = mapped_column(String(16))
     content_unit_label: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
     quantity: Mapped[int] = mapped_column(Integer)
+    user_id: Mapped[str] = mapped_column(String(255))
+    source_device_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
+    source: Mapped[Source] = mapped_column(String(16))
+
+    batch_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True, deferred=True)
+
+
+class BatchAdjustmentEvent(Base):
+    __tablename__ = "batch_adjustment_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    batch_id: Mapped[str] = mapped_column(String(36))
+    product_id: Mapped[str] = mapped_column(String(36), ForeignKey("products.id"))
+    timestamp: Mapped[int] = mapped_column(Integer)
+    mhd: Mapped[Optional[str]] = mapped_column(String(10), nullable=True)
+    date_kind: Mapped[Optional[str]] = mapped_column(String(16), nullable=True)
+    freeze_state: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
+    freeze_date: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     user_id: Mapped[str] = mapped_column(String(255))
     source_device_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
     source: Mapped[Source] = mapped_column(String(16))

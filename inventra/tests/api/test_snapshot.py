@@ -72,7 +72,7 @@ def test_snapshot_entity_is_the_full_state_not_a_patch_of_only_the_changed_field
     )
     resp = client.get("/api/v1/snapshot", headers=_headers(device))
     entity = resp.json()["entities"][0]
-    assert entity["snapshot"] == {"id": location_id, "name": "Vorratskeller", "version": 2, "deletedAt": None}
+    assert entity["snapshot"] == {"id": location_id, "name": "Vorratskeller", "version": 2, "deletedAt": None, "kind": "PANTRY"}
 
 
 def test_snapshot_pagination_is_stable_and_deterministic_across_repeated_calls(api_client_with_device):

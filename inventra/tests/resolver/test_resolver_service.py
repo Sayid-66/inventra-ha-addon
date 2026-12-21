@@ -31,7 +31,7 @@ def _reset(monkeypatch, tmp_path):
     subprocess.run(
         [sys.executable, "-m", "alembic", "upgrade", "head"],
         cwd=os.path.join(os.path.dirname(__file__), "..", ".."),
-        env={**os.environ, "INVENTRA_DB_PATH": db_path}, check=True,
+        env={**os.environ, "INVENTRA_DB_PATH": db_path}, check=True, timeout=30,
     )
     monkeypatch.setenv("INVENTRA_DB_PATH", db_path)
     reset_settings_cache()
@@ -279,3 +279,63 @@ def test_unparseable_raw_quantity_reaches_merge_unchanged(monkeypatch, name, raw
         "off": SourceResult("off", "FOUND", SourceCandidate(name, None, raw, None, None, None))})
     assert seen == [{"off": raw}]
     assert fields["quantity"] == original({"off": raw})
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("mode", ["deadline", "fast", "raises"])
+async def test_fetch_sources_retains_individual_results(monkeypatch, mode):
+    from inventra_backend.resolver.source_client import SourceCandidate, SourceResult
+
+    started = set()
+    cancelled = set()
+    slow_id = ALL_SOURCES[-1].source_id
+    settings = Settings(resolver_global_deadline_seconds=0.05)
+
+    async def fake_fetch(config, barcode, settings):
+        started.add(config.source_id)
+        try:
+            await asyncio.sleep(0.2 if mode == "deadline" and config.source_id == slow_id else 0.001)
+        except asyncio.CancelledError:
+            cancelled.add(config.source_id)
+            raise
+        if mode == "raises" and config.source_id == slow_id:
+            raise ValueError("private source details")
+        return SourceResult(config.source_id, "FOUND",
+                            SourceCandidate("Milch", None, "500 ml", None, None, None))
+
+    monkeypatch.setattr(resolver_service, "_fetch_one_source", fake_fetch)
+    results = await asyncio.wait_for(resolver_service._fetch_all_sources("999", settings), timeout=1)
+    assert list(results) == [config.source_id for config in ALL_SOURCES]
+    assert started == set(results)
+    for source_id, result in results.items():
+        if source_id == slow_id and mode != "fast":
+            assert result == SourceResult(source_id, "ERROR", None,
+                                          error="global_deadline" if mode == "deadline" else "ValueError")
+        else:
+            assert result.status == "FOUND"
+            assert result.candidate.name == "Milch"
+            assert result.error is None
+    assert cancelled == ({slow_id} if mode == "deadline" else set())
+
+
+@pytest.mark.anyio
+async def test_resolve_merges_fast_source_when_other_sources_exceed_deadline(monkeypatch):
+    from inventra_backend.resolver.source_client import SourceCandidate, SourceResult
+
+    settings = Settings(resolver_global_deadline_seconds=0.05)
+    monkeypatch.setattr(resolver_service, "get_settings", lambda: settings)
+
+    async def fake_fetch(config, barcode, settings):
+        await asyncio.sleep(0.001 if config.source_id == "off" else 0.2)
+        return SourceResult(config.source_id, "FOUND",
+                            SourceCandidate("Milch", None, "500 ml", None, None, None))
+
+    monkeypatch.setattr(resolver_service, "_fetch_one_source", fake_fetch)
+    result = await asyncio.wait_for(resolver_service.resolve("9999999999997"), timeout=2)
+    assert result.fields["name"].value == "Milch"
+    assert result.fields["quantity"].value == "500 ml"
+    assert result.resolution_id is not None
+    assert result.raw_sources["off"]["status"] == "FOUND"
+    for config in ALL_SOURCES:
+        if config.source_id != "off":
+            assert result.raw_sources[config.source_id] == {"status": "ERROR", "error": "global_deadline"}

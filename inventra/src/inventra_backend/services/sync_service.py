@@ -12,6 +12,7 @@ from .instance_service import get_addon_version, get_current_revision, get_insta
 # Bump whenever a migration changes synced data without change_log entries.
 # 2 = units catalog migration 0006.
 SYNC_DATA_EPOCH = 2
+SYNC_CAPABILITIES = ("wp45-batches-v1",)
 
 
 def fetch_sync_page(db: Session, since_revision: int, limit: int = 200) -> dict:
@@ -25,6 +26,7 @@ def fetch_sync_page(db: Session, since_revision: int, limit: int = 200) -> dict:
     if not rows:
         return {
             "dataEpoch": SYNC_DATA_EPOCH,
+            "capabilities": list(SYNC_CAPABILITIES),
             "instanceId": get_instance_id(db),
             "addonVersion": get_addon_version(),
             "currentRevision": get_current_revision(db),
@@ -58,6 +60,7 @@ def fetch_sync_page(db: Session, since_revision: int, limit: int = 200) -> dict:
     ).first() is not None
 
     return {
+        "capabilities": list(SYNC_CAPABILITIES),
         "dataEpoch": SYNC_DATA_EPOCH,
         "instanceId": get_instance_id(db),
         "addonVersion": get_addon_version(),

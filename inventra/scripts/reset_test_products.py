@@ -44,6 +44,7 @@ CANDIDATE_UNIT_ID = "01a0e23c-6868-7bbd-b54a-195fc8a12ad3"
 CANDIDATE_UNIT_NAME = "Grosseimer"
 TARGET_IDS = tuple(id_ for id_, _name in TARGET_PRODUCTS)
 CLEAR_MODELS = (
+    m.BatchAdjustmentEvent,
     m.Product, m.Barcode, m.Batch, m.PurchaseEvent, m.ConsumptionEvent,
     m.CorrectionEvent, m.RelocationEvent, m.BringWatchState,
 )

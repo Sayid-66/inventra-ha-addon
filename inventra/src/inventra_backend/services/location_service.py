@@ -7,6 +7,7 @@ from ..db.models import Batch, ChangeKind, ConsumptionEvent, CorrectionEvent, Lo
 from ..errors import BusinessRuleViolation, DuplicateEntityError, StaleVersionError
 from ..idempotency.operations import run_idempotent
 from ..revision.change_log import ChangeSet
+from .location_kind import LOCATION_KINDS, suggest_location_kind
 
 
 def normalize_name(raw: str) -> str:
@@ -17,13 +18,14 @@ def _to_dict(location: Location) -> dict:
     return {
         "id": location.id,
         "name": location.name,
+        "kind": location.kind,
         "version": location.version,
         "deletedAt": location.deleted_at.isoformat() if location.deleted_at else None,
     }
 
 
 def create_location(
-    db: Session, cs: ChangeSet, operation_id: str, id: str, name: str,
+    db: Session, cs: ChangeSet, operation_id: str, id: str, name: str, kind: str | None = None,
 ) -> dict:
     def perform() -> dict:
         normalized = normalize_name(name)
@@ -33,19 +35,25 @@ def create_location(
         if existing is not None:
             raise DuplicateEntityError("Location", "normalizedName", normalized)
 
-        location = Location(id=id, name=name, normalized_name=normalized, version=1)
+        if kind is not None and kind not in LOCATION_KINDS:
+            raise BusinessRuleViolation("INVALID_LOCATION_KIND", "Unknown location kind")
+        location = Location(id=id, name=name, kind=kind or suggest_location_kind(name), normalized_name=normalized, version=1)
         db.add(location)
         db.flush()
         result = _to_dict(location)
         cs.record("Location", id, ChangeKind.CREATE, result)
         return result
 
-    return run_idempotent(db, operation_id, {"op": "create_location", "id": id, "name": name}, perform)
+    payload = {"op": "create_location", "id": id, "name": name}
+    if kind is not None:
+        payload["kind"] = kind
+    return run_idempotent(db, operation_id, payload, perform)
 
 
 def update_location(
-    db: Session, cs: ChangeSet, operation_id: str, id: str, name: str, version: int,
+    db: Session, cs: ChangeSet, operation_id: str, id: str, name: str | None, version: int, kind: str | None = None,
 ) -> dict:
+    """Update location metadata; changing kind never rewrites existing batches."""
     def perform() -> dict:
         location = db.get(Location, id)
         if location is None or location.deleted_at is not None:
@@ -53,14 +61,21 @@ def update_location(
         if location.version != version:
             raise StaleVersionError("Location", id, _to_dict(location))
 
-        normalized = normalize_name(name)
+        if name is None and kind is None:
+            raise BusinessRuleViolation("EMPTY_LOCATION_UPDATE", "name or kind is required")
+        if kind is not None:
+            if kind not in LOCATION_KINDS:
+                raise BusinessRuleViolation("INVALID_LOCATION_KIND", "Unknown location kind")
+            location.kind = kind
+        updated_name = name if name is not None else location.name
+        normalized = normalize_name(updated_name)
         clash = db.execute(
             select(Location).where(Location.normalized_name == normalized, Location.id != id, Location.deleted_at.is_(None))
         ).scalar_one_or_none()
         if clash is not None:
             raise DuplicateEntityError("Location", "normalizedName", normalized)
 
-        location.name = name
+        location.name = updated_name
         location.normalized_name = normalized
         location.version += 1
         db.flush()
@@ -68,9 +83,10 @@ def update_location(
         cs.record("Location", id, ChangeKind.UPDATE, result)
         return result
 
-    return run_idempotent(
-        db, operation_id, {"op": "update_location", "id": id, "name": name, "version": version}, perform
-    )
+    payload = {"op": "update_location", "id": id, "name": name, "version": version}
+    if kind is not None:
+        payload["kind"] = kind
+    return run_idempotent(db, operation_id, payload, perform)
 
 
 def soft_delete_location(db: Session, cs: ChangeSet, operation_id: str, id: str, version: int) -> dict:

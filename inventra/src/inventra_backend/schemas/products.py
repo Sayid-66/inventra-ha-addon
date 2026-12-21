@@ -26,6 +26,8 @@ class ProductCreateRequest(BaseModel):
     category: Optional[str] = Field(default=None, max_length=200)
     variant: Optional[str] = Field(default=None, max_length=200)
 
+    shelf_life_rule_id: Optional[str] = Field(default=None, alias="shelfLifeRuleId")
+
     model_config = {"populate_by_name": True}
 
 
@@ -45,6 +47,8 @@ class ProductUpdateRequest(BaseModel):
     product_quantity_unit: Optional[str] = Field(default=None, alias="productQuantityUnit", max_length=40)
     category: Optional[str] = Field(default=None, max_length=200)
     variant: Optional[str] = Field(default=None, max_length=200)
+
+    shelf_life_rule_id: Optional[str] = Field(default=None, alias="shelfLifeRuleId")
 
     model_config = {"populate_by_name": True}
 
@@ -70,5 +74,7 @@ class ProductResponse(BaseModel):
     category: Optional[str] = None
     variant: Optional[str] = None
     field_provenance: dict = Field(default_factory=dict, alias="fieldProvenance")
+
+    shelf_life_rule_id: Optional[str] = Field(default=None, alias="shelfLifeRuleId")
 
     model_config = {"populate_by_name": True}

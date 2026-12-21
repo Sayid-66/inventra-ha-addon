@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
@@ -21,7 +22,7 @@ def _migrate(db_path: str) -> None:
         [sys.executable, "-m", "alembic", "upgrade", "head"],
         cwd=ADDON_ROOT,
         env={**os.environ, "INVENTRA_DB_PATH": db_path},
-        check=True,
+        check=True, timeout=30,
     )
 
 
@@ -30,21 +31,37 @@ def anyio_backend():
     return "asyncio"
 
 
+def _prepare_database(seed, db_path: str) -> None:
+    # Upgrade legacy test data in place. Only new databases start from the seed.
+    if os.path.exists(db_path):
+        _migrate(db_path)
+    else:
+        shutil.copyfile(seed, db_path)
+
+
+@pytest.fixture(scope="session")
+def empty_inventory_db(tmp_path_factory):
+    """Run real migrations once. Give each test its own isolated copy."""
+    seed = tmp_path_factory.mktemp("schema") / "empty.db"
+    _migrate(str(seed))
+    return seed
+
+
 @pytest.fixture
-def db_session(tmp_path):
+def db_session(tmp_path, empty_inventory_db):
     from sqlalchemy.orm import Session
     from inventra_backend.db.base import configure_engine
     db_path = str(tmp_path / "unit.db")
-    _migrate(db_path)
+    _prepare_database(empty_inventory_db, db_path)
     engine = configure_engine(db_path)
     with Session(engine) as session:
         yield session
 
 
 @pytest.fixture
-def api_client(tmp_path, monkeypatch) -> TestClient:
+def api_client(tmp_path, monkeypatch, empty_inventory_db) -> TestClient:
     db_path = str(tmp_path / "api.db")
-    _migrate(db_path)
+    _prepare_database(empty_inventory_db, db_path)
     monkeypatch.setenv("INVENTRA_DB_PATH", db_path)
     reset_settings_cache()
     get_settings().db_path = db_path
@@ -52,9 +69,9 @@ def api_client(tmp_path, monkeypatch) -> TestClient:
 
 
 @pytest.fixture
-def ingress_client(tmp_path, monkeypatch) -> TestClient:
+def ingress_client(tmp_path, monkeypatch, empty_inventory_db) -> TestClient:
     db_path = str(tmp_path / "ingress.db")
-    _migrate(db_path)
+    _prepare_database(empty_inventory_db, db_path)
     monkeypatch.setenv("INVENTRA_DB_PATH", db_path)
     monkeypatch.setenv("INVENTRA_INGRESS_PROXY_IP", "testclient")
     reset_settings_cache()

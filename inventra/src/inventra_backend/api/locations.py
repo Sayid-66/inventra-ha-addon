@@ -29,7 +29,7 @@ def create_location_route(
     body: LocationCreateRequest, db: Session = Depends(get_db), device: Device = Depends(require_device),
 ):
     with change_set(db) as cs:
-        return create_location(db, cs, body.operation_id, body.id, body.name)
+        return create_location(db, cs, body.operation_id, body.id, body.name, kind=body.kind)
 
 
 @router.patch("/{location_id}", response_model=LocationResponse)
@@ -38,7 +38,7 @@ def update_location_route(
     db: Session = Depends(get_db), device: Device = Depends(require_device),
 ):
     with change_set(db) as cs:
-        return update_location(db, cs, body.operation_id, location_id, body.name, body.version)
+        return update_location(db, cs, body.operation_id, location_id, body.name, body.version, kind=body.kind)
 
 
 @router.delete("/{location_id}", response_model=LocationResponse)

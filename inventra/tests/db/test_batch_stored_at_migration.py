@@ -6,6 +6,7 @@ import sys
 
 import pytest
 from sqlalchemy import create_engine, inspect, text
+from types import SimpleNamespace
 from sqlalchemy.orm import Session
 
 from inventra_backend.db.models import Batch
@@ -36,7 +37,7 @@ def test_migration_backfills_and_resyncs_one_revision(tmp_path, counter, populat
             for i, product, destination, timestamp in [(1, 'p', 'f', 500), (2, 'p', 'f', 2000), (3, 'p', 'f', 3000), (4, 'other', 'f', 9000), (5, 'p', 'v', 3500)]:
                 db.execute(text("INSERT INTO relocation_events (id, product_id, timestamp, from_location_id, to_location_id, stock_kind, quantity, user_id, source) VALUES (:id, :product, :timestamp, 'v', :destination, 'CONTENT', 1, 'u', 'ANDROID')"),
                            {"id": str(i), "product": product, "timestamp": timestamp, "destination": destination})
-    migrate(path, "upgrade", "head")
+    migrate(path, "upgrade", "0012_batch_stored_at")
     assert "stored_at" in {c["name"] for c in inspect(engine).get_columns("batches")}
     expected_revision = max(counter, 7) + 1 if populated else counter
     with engine.connect() as db:
@@ -47,18 +48,18 @@ def test_migration_backfills_and_resyncs_one_revision(tmp_path, counter, populat
         assert all(row["change_kind"] == "UPDATE" for row in rows)
     if populated:
         with Session(engine) as db:
-            batches = {b.id: b for b in db.query(Batch).all()}
+            batches = {r["id"]: SimpleNamespace(**dict(r), freeze_state="FRESH", thawed_at=None, date_kind=None) for r in db.execute(text("SELECT * FROM batches")).mappings()}
             assert {key: b.stored_at for key, b in batches.items()} == {"a": 3000, "b": 4000, "c": 6000}
             for row in rows:
                 snapshot = json.loads(row["snapshot"])
-                assert snapshot == _batch_to_dict(batches[row["entity_id"]])
+                assert snapshot == {key: value for key, value in _batch_to_dict(batches[row["entity_id"]]).items() if key not in {"freezeState", "thawedAt", "dateKind"}}
                 assert type(snapshot["isContentTracked"]) is bool
             snapshot = fetch_snapshot_page(db, None, None, None)
             delta = fetch_sync_page(db, max(counter, 7))
             for entities in (snapshot["entities"], delta["changes"]):
                 assert {e["entityId"]: e["snapshot"]["storedAt"] for e in entities if e["entityType"] == "Batch"} == {"a": 3000, "b": 4000, "c": 6000}
     # Repeated upgrade head must not allocate another revision or log duplicates.
-    migrate(path, "upgrade", "head")
+    migrate(path, "upgrade", "0012_batch_stored_at")
     with engine.connect() as db:
         assert db.execute(text("SELECT COUNT(*) FROM change_log")).scalar_one() == (4 if populated else 1)
     migrate(path, "downgrade", "0011_instance_identity")
@@ -128,7 +129,7 @@ def test_backfill_respects_origin_freezer_transfers_and_stock_kind(
                      stock_kind, quantity, user_id, source)
                 VALUES (:id, 'p', :timestamp, :source, 'f', :kind, 1, 'u', 'ANDROID')
             """), {"id": event_id, "timestamp": timestamp, "source": source, "kind": kind})
-    migrate(path, "upgrade", "head")
+    migrate(path, "upgrade", "0012_batch_stored_at")
     with engine.connect() as db:
         assert db.execute(text("SELECT stored_at FROM batches WHERE id='a'")).scalar_one() == expected
         rows = db.execute(text("SELECT * FROM change_log WHERE entity_type='Batch'")).mappings().all()

@@ -27,12 +27,12 @@ def test_0009_repairs_in_one_revision_or_allocates_none(tmp_path, repair, counte
             db.execute(text("INSERT INTO barcodes (code, product_id, version) VALUES ('one', 'old', 3), ('two', 'old', 1)"))
         db.execute(text("UPDATE revision_counter SET current_revision = :counter WHERE id = 0"), {"counter": counter})
         db.execute(text("INSERT INTO change_log (revision, entity_type, entity_id, change_kind, snapshot, created_at) VALUES (7, 'Product', 'live', 'CREATE', '{}', '2026-09-01')"))
-    upgrade(path, "head")
+    upgrade(path, "0009_release_barcodes_of_deleted_products")
     with engine.connect() as db:
         rows = db.execute(text("SELECT * FROM change_log WHERE revision > 7")).mappings().all()
         assert len(rows) == (2 if repair else 0)
         assert db.execute(text("SELECT current_revision FROM revision_counter WHERE id = 0")).scalar_one() == (counter + 1 if repair else counter)
-        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0012_batch_stored_at"
+        assert db.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0009_release_barcodes_of_deleted_products"
         for row in rows:
             assert row['revision'] == counter + 1
             assert row['entity_type'] == 'Barcode'
