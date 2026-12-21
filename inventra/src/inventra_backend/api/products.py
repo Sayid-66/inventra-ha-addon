@@ -85,6 +85,7 @@ def create_product_route(
             db, cs, body.operation_id, body.id, body.name, body.image_url, body.min_stock,
             body.content_unit_label, body.brand, quantity, unit_id,
             body.category, body.variant, provenance,
+            **({"shelf_life_rule_id": body.shelf_life_rule_id} if "shelf_life_rule_id" in body.model_fields_set else {}),
         )
 
 
@@ -105,7 +106,7 @@ def update_product_route(
     present = body.model_fields_set
     updates = {
         field: getattr(body, field)
-        for field in ("name", "image_url", "min_stock", "content_unit_label", "brand", "category", "variant")
+        for field in ("name", "image_url", "min_stock", "content_unit_label", "brand", "category", "variant", "shelf_life_rule_id")
         if field in present
     }
     submitted = {
