@@ -1,19 +1,67 @@
 from __future__ import annotations
 
 import json as _json
+import time
 from typing import Optional
 
-from sqlalchemy import case, func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import case, func, inspect, select
+from sqlalchemy.orm import Session, undefer
 
 from .ids import new_id
-from .location_kind import is_freezer_location_name
-from ..db.models import Batch, ChangeKind, ConsumptionEvent, CorrectionEvent, Location, Store, Product, PurchaseEvent, RelocationEvent
+from ..db.models import Batch, BatchAdjustmentEvent, ChangeKind, ConsumptionEvent, CorrectionEvent, Location, Store, Product, PurchaseEvent, RelocationEvent
 from ..errors import BusinessRuleViolation
 from ..idempotency.operations import run_idempotent
 from ..resolver.provenance import derive_field_provenance
 from ..resolver.resolution_store import get_resolution
 from ..revision.change_log import ChangeSet
+
+
+def _add_optional(payload: dict, **fields) -> None:
+    payload.update({key: value for key, value in fields.items() if value is not None})
+
+
+def _event_load_options(db: Session, model) -> list:
+    # One schema check per table/call; old migrations lack these deferred fields.
+    columns = {column["name"] for column in inspect(db.connection()).get_columns(model.__tablename__)}
+    return [undefer(getattr(model, attr.key)) for attr in inspect(model).column_attrs
+            if attr.deferred and attr.key in columns]
+
+
+def _event_optional(event, name: str):
+    # Migration 0005 calls the live history serializers before 0014 exists.
+    # Deferred event columns keep its ORM query compatible with that schema.
+    state = inspect(event)
+    if name in state.unloaded and state.session is not None:
+        columns = inspect(state.session.connection()).get_columns(event.__tablename__)
+        if name not in {column["name"] for column in columns}:
+            return None
+    return getattr(event, name)
+
+
+def _selected_batch(db: Session, batch_id: str, product_id: str, location_id: str, is_content_tracked: bool) -> Batch:
+    batch = db.get(Batch, batch_id)
+    if (batch is None or batch.product_id != product_id or batch.location_id != location_id
+            or batch.is_content_tracked != is_content_tracked or batch.remaining_quantity <= 0):
+        raise BusinessRuleViolation("BATCH_MISMATCH", "Batch does not match product, location and stock kind")
+    return batch
+
+
+def _freeze_data(location: Location, state: str | None, date: int | None, timestamp: int, *, adjustment: bool = False):
+    now = int(time.time() * 1000)
+    if location.kind != "FREEZER":
+        if state not in (None, "FRESH") or date is not None or (adjustment and state is not None):
+            raise BusinessRuleViolation("INVALID_FREEZE_STATE", "Freeze data requires a freezer location")
+        return "FRESH", None
+    state = state or "FROZEN_UNKNOWN"
+    if state not in ("FROZEN_BY_ME", "BOUGHT_FROZEN", "FROZEN_UNKNOWN"):
+        raise BusinessRuleViolation("INVALID_FREEZE_STATE", "Invalid freezer state")
+    if date is not None and (date < 0 or date > (now if adjustment else min(timestamp, now + 300_000))):
+        raise BusinessRuleViolation("INVALID_FREEZE_DATE", "Freeze date is later than the allowed timestamp")
+    if date is not None and state != "FROZEN_BY_ME":
+        raise BusinessRuleViolation("INVALID_FREEZE_DATE", "Freeze date requires FROZEN_BY_ME")
+    if adjustment and state == "FROZEN_BY_ME" and date is None:
+        raise BusinessRuleViolation("INVALID_FREEZE_DATE", "FROZEN_BY_ME requires freezeDate")
+    return state, (date if date is not None else timestamp) if state == "FROZEN_BY_ME" else None
 
 
 def _require_active_product(db: Session, product_id: str) -> Product:
@@ -41,6 +89,9 @@ def _batch_to_dict(batch: Batch) -> dict:
         "mhd": batch.mhd,
         "eventTimestamp": batch.event_timestamp,
         "storedAt": batch.stored_at,
+        "freezeState": batch.freeze_state,
+        "thawedAt": batch.thawed_at,
+        "dateKind": batch.date_kind,
         "isContentTracked": batch.is_content_tracked,
         "contentUnitLabel": batch.content_unit_label,
         "remainingQuantity": batch.remaining_quantity,
@@ -48,7 +99,7 @@ def _batch_to_dict(batch: Batch) -> dict:
 
 
 def _purchase_event_to_dict(event: PurchaseEvent) -> dict:
-    return {
+    result = {
         "eventId": event.id, "productId": event.product_id, "timestamp": event.timestamp,
         "barcode": event.barcode, "locationId": event.location_id, "quantity": event.quantity,
         "storeId": event.store_id, "pricePerUnitCents": event.price_per_unit_cents, "mhd": event.mhd,
@@ -56,6 +107,9 @@ def _purchase_event_to_dict(event: PurchaseEvent) -> dict:
         "contentBreakdown": event.content_breakdown, "userId": event.user_id,
         "sourceDeviceId": event.source_device_id, "source": event.source,
     }
+
+    _add_optional(result, freezeState= _event_optional(event, "freeze_state"), freezeDate= _event_optional(event, "freeze_date"), dateKind= _event_optional(event, "date_kind"))
+    return result
 
 
 def _ordered_batches(db: Session, product_id: str, location_id: str, is_content_tracked: bool) -> list[Batch]:
@@ -88,7 +142,7 @@ class InsufficientStockError(BusinessRuleViolation):
 
 
 def _deplete_fifo(
-    db: Session, cs: ChangeSet, product_id: str, location_id: str, is_content_tracked: bool, amount: int,
+    db: Session, cs: ChangeSet, product_id: str, location_id: str, is_content_tracked: bool, amount: int, batch_id: str | None = None,
 ) -> list[tuple[dict, int]]:
     """Depletes `amount` across ordered batches (earliest MHD first, ties
     -> older event first, no-MHD last). Returns each batch's pre-mutation
@@ -97,7 +151,8 @@ def _deplete_fifo(
     pool's total is less than `amount`."""
     if amount <= 0:
         raise BusinessRuleViolation("INVALID_QUANTITY", "quantity must be positive")
-    ordered = _ordered_batches(db, product_id, location_id, is_content_tracked)
+    ordered = ([_selected_batch(db, batch_id, product_id, location_id, is_content_tracked)]
+               if batch_id is not None else _ordered_batches(db, product_id, location_id, is_content_tracked))
     if sum(b.remaining_quantity for b in ordered) < amount:
         raise InsufficientStockError(product_id, location_id)
 
@@ -113,6 +168,9 @@ def _deplete_fifo(
             "mhd": batch.mhd,
             "event_timestamp": batch.event_timestamp,
             "stored_at": batch.stored_at,
+            "freeze_state": batch.freeze_state,
+            "thawed_at": batch.thawed_at,
+            "date_kind": batch.date_kind,
             "content_unit_label": batch.content_unit_label,
         }
         taken.append((snapshot, take))
@@ -137,6 +195,7 @@ def commit_purchase(
     min_stock: Optional[int], content_unit_label: Optional[str], content_total: Optional[int],
     content_breakdown: Optional[str], timestamp: int, user_id: str, device_id: Optional[str], source: str,
     product_update: Optional[dict] = None,
+    freeze_state: Optional[str] = None, freeze_date: Optional[int] = None, date_kind: Optional[str] = None,
 ) -> dict:
     """Atomically book stock and optionally apply provided product fields.
 
@@ -149,6 +208,9 @@ def commit_purchase(
     """
     def perform() -> dict:
         _require_active_reference(db, Location, location_id, "LOCATION_NOT_FOUND")
+        batch_state, stored_at = _freeze_data(db.get(Location, location_id), freeze_state, freeze_date, timestamp)
+        if date_kind not in (None, "BEST_BEFORE", "USE_BY"):
+            raise BusinessRuleViolation("INVALID_DATE_KIND", "Unknown date kind")
         if store_id is not None:
             _require_active_reference(db, Store, store_id, "STORE_NOT_FOUND")
         if new_product is None:
@@ -232,6 +294,7 @@ def commit_purchase(
             location_id=location_id, quantity=quantity, store_id=store_id,
             price_per_unit_cents=price_per_unit_cents, mhd=mhd, content_unit_label=content_unit_label,
             content_total=content_total, content_breakdown=content_breakdown,
+            freeze_state=freeze_state, freeze_date=freeze_date, date_kind=date_kind,
             user_id=user_id, source_device_id=device_id, source=source,
         )
         db.add(event)
@@ -241,7 +304,8 @@ def commit_purchase(
         batch_id = new_id()
         batch = Batch(
             id=batch_id, product_id=product.id, purchase_event_id=event_id, correction_event_id=None,
-            location_id=location_id, mhd=mhd, event_timestamp=timestamp, stored_at=timestamp,
+            location_id=location_id, mhd=mhd, event_timestamp=timestamp,
+            stored_at=stored_at, freeze_state=batch_state, date_kind=date_kind,
             is_content_tracked=is_content_tracked, content_unit_label=content_unit_label,
             remaining_quantity=content_total if is_content_tracked else quantity,
         )
@@ -261,32 +325,42 @@ def commit_purchase(
     # Preserve hashes of legacy operations queued before productUpdate existed.
     if product_update is not None:
         payload["productUpdate"] = product_update
+    _add_optional(payload, freezeState=freeze_state, freezeDate=freeze_date, dateKind=date_kind)
     return run_idempotent(db, operation_id, payload, perform)
 
 
 def _consumption_event_to_dict(event: ConsumptionEvent) -> dict:
-    return {
+    result = {
         "eventId": event.id, "productId": event.product_id, "timestamp": event.timestamp,
         "locationId": event.location_id, "stockKind": event.stock_kind,
         "contentUnitLabel": event.content_unit_label, "quantity": event.quantity,
         "userId": event.user_id, "sourceDeviceId": event.source_device_id, "source": event.source,
     }
 
+    _add_optional(result, batchId= _event_optional(event, "batch_id"))
+    return result
+
+
+def voice_payload(name: str, quantity: int) -> dict:
+    # Event ID and timestamp are generated on the server for voice commands.
+    return {"op": "consume_by_name", "productName": name, "quantity": quantity}
+
 
 def consume(
     db: Session, cs: ChangeSet, operation_id: str, event_id: str, product_id: str, location_id: str,
     stock_kind: str, quantity: int, timestamp: int, user_id: str, device_id: Optional[str], source: str,
+    batch_id: Optional[str] = None, *, voice_name: Optional[str] = None,
 ) -> dict:
     def perform() -> dict:
         product = _require_active_product(db, product_id)
         _require_active_reference(db, Location, location_id, "LOCATION_NOT_FOUND")
         is_content_tracked = stock_kind == "CONTENT"
-        _deplete_fifo(db, cs, product_id, location_id, is_content_tracked, quantity)
+        _deplete_fifo(db, cs, product_id, location_id, is_content_tracked, quantity, batch_id)
         content_unit_label = product.content_unit_label if is_content_tracked else None
         event = ConsumptionEvent(
             id=event_id, product_id=product_id, timestamp=timestamp, location_id=location_id,
             stock_kind=stock_kind, content_unit_label=content_unit_label, quantity=quantity,
-            user_id=user_id, source_device_id=device_id, source=source,
+            user_id=user_id, source_device_id=device_id, source=source, batch_id=batch_id,
         )
         db.add(event)
         db.flush()
@@ -294,15 +368,18 @@ def consume(
         cs.record("ConsumptionEvent", event_id, ChangeKind.EVENT, result)
         return result
 
+    if voice_name is not None:
+        return run_idempotent(db, operation_id, voice_payload(voice_name, quantity), perform)
     payload = {
         "op": "consume", "id": event_id, "productId": product_id, "locationId": location_id,
         "stockKind": stock_kind, "quantity": quantity, "timestamp": timestamp,
     }
+    _add_optional(payload, batchId=batch_id)
     return run_idempotent(db, operation_id, payload, perform)
 
 
 def _correction_event_to_dict(event: CorrectionEvent) -> dict:
-    return {
+    result = {
         "eventId": event.id, "productId": event.product_id, "timestamp": event.timestamp,
         "locationId": event.location_id, "stockKind": event.stock_kind,
         "contentUnitLabel": event.content_unit_label, "oldQuantity": event.old_quantity,
@@ -310,18 +387,24 @@ def _correction_event_to_dict(event: CorrectionEvent) -> dict:
         "userId": event.user_id, "sourceDeviceId": event.source_device_id, "source": event.source,
     }
 
+    _add_optional(result, batchId= _event_optional(event, "batch_id"))
+    return result
+
 
 def correct_stock(
     db: Session, cs: ChangeSet, operation_id: str, event_id: str, product_id: str, location_id: str,
     stock_kind: str, content_unit_label: Optional[str], new_quantity: int, mhd_for_increase: Optional[str],
     timestamp: int, user_id: str, device_id: Optional[str], source: str,
+    batch_id: Optional[str] = None,
 ) -> dict:
     def perform() -> dict:
         _require_active_product(db, product_id)
         _require_active_reference(db, Location, location_id, "LOCATION_NOT_FOUND")
+        is_content_tracked = stock_kind == "CONTENT"
+        # Check batchId ownership before quantity ranges so mismatches always yield BATCH_MISMATCH.
+        selected = _selected_batch(db, batch_id, product_id, location_id, is_content_tracked) if batch_id is not None else None
         if new_quantity < 0:
             raise BusinessRuleViolation("INVALID_QUANTITY", "newQuantity must be non-negative")
-        is_content_tracked = stock_kind == "CONTENT"
         current = _current_quantity(db, product_id, location_id, is_content_tracked)
         if new_quantity == current:
             raise BusinessRuleViolation("NO_OP_CORRECTION", "newQuantity must differ from the current quantity")
@@ -330,25 +413,31 @@ def correct_stock(
             id=event_id, product_id=product_id, timestamp=timestamp, location_id=location_id,
             stock_kind=stock_kind, content_unit_label=content_unit_label, old_quantity=current,
             new_quantity=new_quantity, mhd_for_increase=mhd_for_increase,
-            user_id=user_id, source_device_id=device_id, source=source,
+            user_id=user_id, source_device_id=device_id, source=source, batch_id=batch_id,
         )
         db.add(event)
         db.flush()
         cs.record("CorrectionEvent", event_id, ChangeKind.EVENT, _correction_event_to_dict(event))
 
         if new_quantity < current:
-            _deplete_fifo(db, cs, product_id, location_id, is_content_tracked, current - new_quantity)
+            _deplete_fifo(db, cs, product_id, location_id, is_content_tracked, current - new_quantity, batch_id)
+        elif selected is not None:
+            selected.remaining_quantity += new_quantity - current
+            db.flush()
+            cs.record("Batch", selected.id, ChangeKind.UPDATE, _batch_to_dict(selected))
         else:
-            batch_id = new_id()
+            new_batch_id = new_id()
             batch = Batch(
-                id=batch_id, product_id=product_id, purchase_event_id=None, correction_event_id=event_id,
-                location_id=location_id, mhd=mhd_for_increase, event_timestamp=timestamp, stored_at=timestamp,
+                id=new_batch_id, product_id=product_id, purchase_event_id=None, correction_event_id=event_id,
+                location_id=location_id, mhd=mhd_for_increase, event_timestamp=timestamp,
+                stored_at=None,
+                freeze_state="FROZEN_UNKNOWN" if db.get(Location, location_id).kind == "FREEZER" else "FRESH",
                 is_content_tracked=is_content_tracked, content_unit_label=content_unit_label,
                 remaining_quantity=new_quantity - current,
             )
             db.add(batch)
             db.flush()
-            cs.record("Batch", batch_id, ChangeKind.CREATE, _batch_to_dict(batch))
+            cs.record("Batch", new_batch_id, ChangeKind.CREATE, _batch_to_dict(batch))
 
         return _correction_event_to_dict(event)
 
@@ -357,11 +446,12 @@ def correct_stock(
         "stockKind": stock_kind, "contentUnitLabel": content_unit_label, "newQuantity": new_quantity,
         "mhdForIncrease": mhd_for_increase, "timestamp": timestamp,
     }
+    _add_optional(payload, batchId=batch_id)
     return run_idempotent(db, operation_id, payload, perform)
 
 
 def _relocation_event_to_dict(event: RelocationEvent) -> dict:
-    return {
+    result = {
         "eventId": event.id, "productId": event.product_id, "timestamp": event.timestamp,
         "fromLocationId": event.from_location_id, "toLocationId": event.to_location_id,
         "stockKind": event.stock_kind, "contentUnitLabel": event.content_unit_label,
@@ -369,11 +459,15 @@ def _relocation_event_to_dict(event: RelocationEvent) -> dict:
         "sourceDeviceId": event.source_device_id, "source": event.source,
     }
 
+    _add_optional(result, batchId= _event_optional(event, "batch_id"))
+    return result
+
 
 def relocate(
     db: Session, cs: ChangeSet, operation_id: str, event_id: str, product_id: str,
     from_location_id: str, to_location_id: str, stock_kind: str, quantity: int,
     timestamp: int, user_id: str, device_id: Optional[str], source: str,
+    batch_id: Optional[str] = None,
 ) -> dict:
     def perform() -> dict:
         product = _require_active_product(db, product_id)
@@ -383,33 +477,33 @@ def relocate(
             raise BusinessRuleViolation("SAME_LOCATION_RELOCATION", "fromLocationId and toLocationId must differ")
 
         is_content_tracked = stock_kind == "CONTENT"
-        taken = _deplete_fifo(db, cs, product_id, from_location_id, is_content_tracked, quantity)
+        taken = _deplete_fifo(db, cs, product_id, from_location_id, is_content_tracked, quantity, batch_id)
 
-        destination_is_freezer = is_freezer_location_name(db.get(Location, to_location_id).name)
-        keep_freezing_date = (
-            is_freezer_location_name(db.get(Location, from_location_id).name)
-            and destination_is_freezer
-        )
+        destination_is_freezer = db.get(Location, to_location_id).kind == "FREEZER"
+        source_is_freezer = db.get(Location, from_location_id).kind == "FREEZER"
         for snapshot, moved_amount in taken:
-            new_stored_at = (
-                snapshot["stored_at"]
-                if keep_freezing_date
-                else timestamp
-            )
-            existing = db.execute(
-                select(Batch).where(
-                    Batch.location_id == to_location_id,
-                    Batch.purchase_event_id == snapshot["purchase_event_id"] if snapshot["purchase_event_id"] else Batch.purchase_event_id.is_(None),
-                    Batch.correction_event_id == snapshot["correction_event_id"] if snapshot["correction_event_id"] else Batch.correction_event_id.is_(None),
-                )
-            ).scalar_one_or_none()
+            freeze_state = snapshot["freeze_state"]
+            thawed_at = snapshot["thawed_at"]
+            new_stored_at = snapshot["stored_at"]
+            if not source_is_freezer and destination_is_freezer:
+                freeze_state, new_stored_at = "FROZEN_BY_ME", timestamp
+            elif source_is_freezer and not destination_is_freezer and freeze_state != "FRESH":
+                freeze_state, new_stored_at, thawed_at = "FRESH", None, timestamp
+            criteria = {
+                "product_id": product_id, "location_id": to_location_id,
+                "is_content_tracked": is_content_tracked,
+                "purchase_event_id": snapshot["purchase_event_id"],
+                "correction_event_id": snapshot["correction_event_id"],
+                "mhd": snapshot["mhd"], "event_timestamp": snapshot["event_timestamp"],
+                "content_unit_label": snapshot["content_unit_label"],
+                "freeze_state": freeze_state, "stored_at": new_stored_at,
+                "thawed_at": thawed_at, "date_kind": snapshot["date_kind"],
+            }
+            existing = db.scalars(select(Batch).where(
+                *(getattr(Batch, key) == value for key, value in criteria.items())
+            ).order_by(Batch.id).limit(1)).first()
             if existing is not None:
                 existing.remaining_quantity += moved_amount
-                if (destination_is_freezer and existing.stored_at is None) or (keep_freezing_date and new_stored_at is None):
-                    existing.stored_at = None
-                else:
-                    stored_dates = [value for value in (existing.stored_at, new_stored_at) if value is not None]
-                    existing.stored_at = min(stored_dates) if stored_dates else None
                 db.flush()
                 cs.record("Batch", existing.id, ChangeKind.UPDATE, _batch_to_dict(existing))
             else:
@@ -420,6 +514,7 @@ def relocate(
                     correction_event_id=snapshot["correction_event_id"],
                     location_id=to_location_id, mhd=snapshot["mhd"],
                     event_timestamp=snapshot["event_timestamp"], stored_at=new_stored_at,
+                    freeze_state=freeze_state, thawed_at=thawed_at, date_kind=snapshot["date_kind"],
                     is_content_tracked=is_content_tracked,
                     content_unit_label=snapshot["content_unit_label"], remaining_quantity=moved_amount,
                 )
@@ -431,7 +526,7 @@ def relocate(
         event = RelocationEvent(
             id=event_id, product_id=product_id, timestamp=timestamp, from_location_id=from_location_id,
             to_location_id=to_location_id, stock_kind=stock_kind, content_unit_label=content_unit_label,
-            quantity=quantity, user_id=user_id, source_device_id=device_id, source=source,
+            quantity=quantity, user_id=user_id, source_device_id=device_id, source=source, batch_id=batch_id,
         )
         db.add(event)
         db.flush()
@@ -443,4 +538,48 @@ def relocate(
         "op": "relocate", "id": event_id, "productId": product_id, "fromLocationId": from_location_id,
         "toLocationId": to_location_id, "stockKind": stock_kind, "quantity": quantity, "timestamp": timestamp,
     }
+    _add_optional(payload, batchId=batch_id)
+    return run_idempotent(db, operation_id, payload, perform)
+
+
+def adjust_batch(
+    db: Session, cs: ChangeSet, operation_id: str, event_id: str, batch_id: str,
+    user_id: str, device_id: Optional[str], source: str,
+    mhd: Optional[str] = None, date_kind: Optional[str] = None,
+    freeze_state: Optional[str] = None, freeze_date: Optional[int] = None,
+) -> dict:
+    def perform() -> dict:
+        batch = db.get(Batch, batch_id)
+        if batch is None or batch.remaining_quantity <= 0:
+            raise BusinessRuleViolation("BATCH_NOT_FOUND", "Active batch does not exist")
+        _require_active_product(db, batch.product_id)
+        _require_active_reference(db, Location, batch.location_id, "LOCATION_NOT_FOUND")
+        if mhd is None and date_kind is None and freeze_state is None:
+            raise BusinessRuleViolation("EMPTY_BATCH_ADJUSTMENT", "mhd, dateKind or freezeState is required")
+        if date_kind not in (None, "BEST_BEFORE", "USE_BY"):
+            raise BusinessRuleViolation("INVALID_DATE_KIND", "Unknown date kind")
+        timestamp = int(time.time() * 1000)
+        if freeze_state is not None or freeze_date is not None:
+            if freeze_state is None:
+                raise BusinessRuleViolation("INVALID_FREEZE_STATE", "freezeDate requires freezeState")
+            batch.freeze_state, batch.stored_at = _freeze_data(
+                db.get(Location, batch.location_id), freeze_state, freeze_date, timestamp, adjustment=True)
+        if mhd is not None:
+            batch.mhd = mhd
+        if date_kind is not None:
+            batch.date_kind = date_kind
+        db.add(BatchAdjustmentEvent(
+            id=event_id, batch_id=batch_id, product_id=batch.product_id, timestamp=timestamp,
+            mhd=mhd, date_kind=date_kind, freeze_state=freeze_state, freeze_date=freeze_date,
+            user_id=user_id, source_device_id=device_id, source=source,
+        ))
+        db.flush()
+        result = _batch_to_dict(batch)
+        # Adjustment history is persisted separately: no unknown EVENT type for
+        # older Android clients, and no list_events entry. Never merge neighbours.
+        cs.record("Batch", batch.id, ChangeKind.UPDATE, result)
+        return result
+
+    payload = {"op": "adjust_batch", "id": event_id, "batchId": batch_id}
+    _add_optional(payload, mhd=mhd, dateKind=date_kind, freezeState=freeze_state, freezeDate=freeze_date)
     return run_idempotent(db, operation_id, payload, perform)

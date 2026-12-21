@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from ..db.models import ConsumptionEvent, CorrectionEvent, PurchaseEvent, RelocationEvent
 from .inventory_service import (
-    _consumption_event_to_dict, _correction_event_to_dict, _purchase_event_to_dict, _relocation_event_to_dict,
+    _event_load_options, _consumption_event_to_dict, _correction_event_to_dict, _purchase_event_to_dict, _relocation_event_to_dict,
 )
 
 
@@ -26,7 +26,7 @@ def _envelope(event_type: str, event_dict: dict) -> dict:
 
 def list_events(db: Session, product_id: Optional[str] = None) -> list[dict]:
     def _rows(model):
-        stmt = select(model)
+        stmt = select(model).options(*_event_load_options(db, model))
         if product_id is not None:
             stmt = stmt.where(model.product_id == product_id)
         return db.execute(stmt).scalars().all()

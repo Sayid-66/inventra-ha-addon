@@ -18,7 +18,8 @@ from ..db.models import (
     PurchaseEvent,
     RelocationEvent,
 )
-from ..errors import DuplicateEntityError, StaleVersionError
+from .shelf_life_rule_ids import SHELF_LIFE_RULE_IDS
+from ..errors import BusinessRuleViolation, DuplicateEntityError, StaleVersionError
 from ..idempotency.operations import run_idempotent
 from ..revision.change_log import ChangeSet
 from .unit_service import require_unit, unit_reference
@@ -32,6 +33,7 @@ def _to_dict(product: Product) -> dict:
     return {
         "id": product.id,
         "name": product.name,
+        "shelfLifeRuleId": getattr(product, "shelf_life_rule_id", None),
         "imageUrl": product.image_url,
         "minStock": product.min_stock,
         "contentUnitLabel": product.content_unit_label,
@@ -54,15 +56,17 @@ def create_product(
     db: Session, cs: ChangeSet, operation_id: str, id: str, name: str,
     image_url: Optional[str], min_stock: Optional[int], content_unit_label: Optional[str],
     brand: Optional[str] = None, quantity: Optional[float] = None, unit_id: Optional[str] = None,
-    category: Optional[str] = None, variant: Optional[str] = None, field_provenance: Optional[dict] = None,
+    category: Optional[str] = None, variant: Optional[str] = None, field_provenance: Optional[dict] = None, shelf_life_rule_id: Optional[str] | object = _UNSET,
 ) -> dict:
     def perform() -> dict:
+        validate_shelf_life_rule_id(shelf_life_rule_id)
         unit = require_unit(db, unit_id)
         product = Product(
             id=id, name=name, image_url=image_url, min_stock=min_stock,
             content_unit_label=content_unit_label, brand=brand, quantity=quantity,
             unit=unit, category=category, variant=variant,
             field_provenance=json.dumps(field_provenance) if field_provenance else None,
+            shelf_life_rule_id=None if shelf_life_rule_id is _UNSET else shelf_life_rule_id,
             version=1,
         )
         db.add(product)
@@ -77,7 +81,14 @@ def create_product(
         "brand": brand, "quantity": quantity, "unitId": unit_id,
         "category": category, "variant": variant,
     }
+    if shelf_life_rule_id is not _UNSET:
+        payload["shelfLifeRuleId"] = shelf_life_rule_id
     return run_idempotent(db, operation_id, payload, perform)
+
+
+def validate_shelf_life_rule_id(value) -> None:
+    if value is not _UNSET and value is not None and value not in SHELF_LIFE_RULE_IDS:
+        raise BusinessRuleViolation("INVALID_SHELF_LIFE_RULE", "Unknown shelfLifeRuleId")
 
 
 def apply_product_fields(db: Session, product: Product, fields: dict) -> bool:
@@ -86,6 +97,8 @@ def apply_product_fields(db: Session, product: Product, fields: dict) -> bool:
     for field, value in fields.items():
         if value is _UNSET:
             continue
+        if field == "shelf_life_rule_id":
+            validate_shelf_life_rule_id(value)
         if field == "unit_id":
             unit = require_unit(db, value)
             if product.unit_id != value:
@@ -105,11 +118,13 @@ def update_product(
     brand: Optional[str] | object = _UNSET, quantity: Optional[float] | object = _UNSET,
     unit_id: Optional[str] | object = _UNSET, category: Optional[str] | object = _UNSET,
     variant: Optional[str] | object = _UNSET, field_provenance: Optional[dict] | object = _UNSET,
+    shelf_life_rule_id: Optional[str] | object = _UNSET,
 ) -> dict:
     fields = {
         "name": name, "image_url": image_url, "min_stock": min_stock,
         "content_unit_label": content_unit_label, "brand": brand,
         "quantity": quantity, "category": category, "variant": variant,
+        "shelf_life_rule_id": shelf_life_rule_id,
     }
 
     def perform() -> dict:
@@ -134,6 +149,8 @@ def update_product(
         "category": category, "variant": variant,
     }
     payload = {key: value for key, value in payload.items() if value is not _UNSET}
+    if shelf_life_rule_id is not _UNSET:
+        payload["shelfLifeRuleId"] = shelf_life_rule_id
     return run_idempotent(db, operation_id, payload, perform)
 
 
@@ -167,15 +184,16 @@ def backfill_deleted_product_history(db: Session) -> int:
     Live upserts are untouched and a no-op does not allocate a revision.
     """
     from .inventory_service import (
+        _event_load_options,
         _purchase_event_to_dict,
         _consumption_event_to_dict,
         _correction_event_to_dict,
         _relocation_event_to_dict,
     )
 
-    # 0005 invokes this repair before 0006 adds unit_id. Reflect that historical
-    # products schema only on the migration path, avoiding future ORM columns.
-    if "unit_id" not in {c["name"] for c in inspect(db.connection()).get_columns("products")}:
+    # Historical migrations invoke this repair before all current columns exist.
+    # Reflect their schema rather than selecting future ORM columns.
+    if "shelf_life_rule_id" not in {c["name"] for c in inspect(db.connection()).get_columns("products")}:
         table = Table("products", MetaData(), autoload_with=db.connection())
         products = [SimpleNamespace(**dict(row), unit=None) for row in
                     db.execute(select(table).where(table.c.deleted_at.is_not(None))).mappings()]
@@ -206,7 +224,7 @@ def backfill_deleted_product_history(db: Session) -> int:
         ("CorrectionEvent", CorrectionEvent, _correction_event_to_dict),
         ("RelocationEvent", RelocationEvent, _relocation_event_to_dict),
     ):
-        for row in db.scalars(select(model).where(model.product_id.in_(product_ids))):
+        for row in db.scalars(select(model).options(*_event_load_options(db, model)).where(model.product_id.in_(product_ids))):
             if latest.get((entity_type, row.id)) == ChangeKind.DELETE.value:
                 cs.record(entity_type, row.id, ChangeKind.UPDATE, serialize(row))
                 recorded += 1
