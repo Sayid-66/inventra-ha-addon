@@ -20,6 +20,20 @@ def _purchase(client, device, quantity=2):
     )
 
 
+def test_correction_quantity_limit(api_client_with_device):
+    client, device = api_client_with_device
+    _purchase(client, device)
+    payload = {
+        "operationId": test_uuid("opC1"), "id": test_uuid("c1"), "productId": test_uuid("p1"),
+        "locationId": test_uuid("l1"), "stockKind": "STK", "timestamp": 2000,
+    }
+    for quantity, expected in [(100_000_001, 422), (100_000_000, 201)]:
+        response = client.post(
+            "/api/v1/corrections", json={**payload, "newQuantity": quantity}, headers=_headers(device),
+        )
+        assert response.status_code == expected
+
+
 def test_correction_upward_creates_new_batch(api_client_with_device):
     client, device = api_client_with_device
     correction_id = test_uuid("c1")

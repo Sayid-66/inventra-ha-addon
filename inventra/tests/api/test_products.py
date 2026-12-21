@@ -303,3 +303,24 @@ def test_partial_package_size_omission_and_explicit_updates(resolved_product, fi
         assert after[field] == before[field]
     if not fields:
         assert after["fieldProvenance"] == before["fieldProvenance"]
+
+
+@pytest.mark.parametrize("rule", [None, "NONE", "ground_meat", "unknown"])
+def test_wp45_shelf_life_rule_create_update_clear(api_client_with_device, rule):
+    client, device = api_client_with_device
+    headers = {"Authorization": f"Bearer {device.token}"}
+    id_ = test_uuid("wp45-product")
+    body = {"operationId": test_uuid("wp45-create"), "id": id_, "name": "Milk", "shelfLifeRuleId": rule}
+    response = client.post("/api/v1/products", json=body, headers=headers)
+    if rule == "unknown":
+        assert response.status_code == 422
+        body.update(operationId=test_uuid("wp45-create-valid"), shelfLifeRuleId=None)
+        assert client.post("/api/v1/products", json=body, headers=headers).status_code == 201
+    else:
+        assert response.status_code == 201 and response.json()["shelfLifeRuleId"] == rule
+    response = client.patch(f"/api/v1/products/{id_}", json={"operationId": test_uuid("wp45-update"), "version": 1, "shelfLifeRuleId": rule}, headers=headers)
+    assert response.status_code == (422 if rule == "unknown" else 200)
+    if rule != "unknown":
+        assert response.json()["shelfLifeRuleId"] == rule
+        response = client.patch(f"/api/v1/products/{id_}", json={"operationId": test_uuid("wp45-clear"), "version": 2, "shelfLifeRuleId": None}, headers=headers)
+        assert response.status_code == 200 and response.json()["shelfLifeRuleId"] is None
