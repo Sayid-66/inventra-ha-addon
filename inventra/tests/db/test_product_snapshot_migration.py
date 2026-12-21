@@ -6,6 +6,9 @@ import sys
 
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.orm import Session
+from types import SimpleNamespace
+from datetime import datetime
+from inventra_backend.db.models import Unit
 
 from inventra_backend.db.models import ChangeKind, ChangeLog, Product, RevisionCounter
 from inventra_backend.revision.change_log import ChangeSet
@@ -17,7 +20,7 @@ def _upgrade(db_path, revision):
         [sys.executable, "-m", "alembic", "upgrade", revision],
         cwd=Path(__file__).resolve().parents[2],
         env={**os.environ, "INVENTRA_DB_PATH": str(db_path)},
-        check=True,
+        check=True, timeout=30,
     )
 
 
@@ -45,14 +48,19 @@ def test_0007_refreshes_all_products_and_preserves_revision_allocator(tmp_path):
             """), {"id": product_id, "snapshot": json.dumps({"id": product_id, "quantity": 400})})
         db.execute(text("UPDATE revision_counter SET current_revision=7 WHERE id=0"))
 
-    _upgrade(db_path, "head")
+    _upgrade(db_path, "0007_resync_product_snapshots")
     with Session(engine) as db:
         rows = db.scalars(select(ChangeLog).where(ChangeLog.revision == 8)).all()
         assert len(rows) == 3
         assert db.get(RevisionCounter, 0).current_revision == 8
         for row in rows:
             snapshot = json.loads(row.snapshot)
-            expected = product_service._to_dict(db.get(Product, row.entity_id))
+            legacy = db.execute(text("SELECT * FROM products WHERE id=:id"), {"id": row.entity_id}).mappings().one()
+            product = SimpleNamespace(**dict(legacy), unit=db.get(Unit, legacy["unit_id"]) if legacy["unit_id"] else None)
+            if product.deleted_at:
+                product.deleted_at = datetime.fromisoformat(product.deleted_at)
+            expected = product_service._to_dict(product)
+            expected.pop("shelfLifeRuleId")
             assert snapshot.keys() == expected.keys()
             assert snapshot == expected
             assert row.change_kind == ChangeKind.UPDATE.value
@@ -63,14 +71,16 @@ def test_0007_refreshes_all_products_and_preserves_revision_allocator(tmp_path):
         assert json.loads(next(r.snapshot for r in rows if r.entity_id == "active"))["unit"] == {
             "id": unit_id, "name": "Gramm", "abbreviation": "g",
         }
+    _upgrade(db_path, "head")
+    with Session(engine) as db:
         cs = ChangeSet(db)
         product_service.update_product(db, cs, "later-write", "active", 3, name="Updated milk")
         db.commit()
-        assert cs.revision == 9
-        assert db.get(RevisionCounter, 0).current_revision == 9
+        assert cs.revision == 10
+        assert db.get(RevisionCounter, 0).current_revision == 10
     _upgrade(db_path, "head")
     with Session(engine) as db:
-        assert len(db.scalars(select(ChangeLog)).all()) == 7
+        assert len(db.scalars(select(ChangeLog)).all()) == 10
     engine.dispose()
 
 

@@ -34,13 +34,17 @@ def test_0008_frees_deleted_names_without_sync_changes(tmp_path, table, model, s
         db.execute(text(f"INSERT INTO {table} (id, name, normalized_name, version, deleted_at) VALUES ('already', 'Other', '~deleted~already~other', 2, '2026-09-26')"))
         db.execute(text(f"INSERT INTO {table} (id, name, normalized_name, version) VALUES ('live', 'Live', 'live', 1)"))
     upgrade(path, "0008_free_deleted_master_names")
+    with engine.connect() as connection:
+        rows = {row["id"]: row for row in connection.execute(text(f"SELECT * FROM {table}")).mappings()}
     with Session(engine) as db:
-        assert db.get(model, "old").normalized_name == "~deleted~old~keller"
-        assert db.get(model, "old").name == "Keller"
-        assert db.get(model, "old").version == 2
-        assert db.get(model, "already").normalized_name == "~deleted~already~other"
-        assert db.get(model, "live").normalized_name == "live"
+        assert rows["old"]["normalized_name"] == "~deleted~old~keller"
+        assert rows["old"]["name"] == "Keller"
+        assert rows["old"]["version"] == 2
+        assert rows["already"]["normalized_name"] == "~deleted~already~other"
+        assert rows["live"]["normalized_name"] == "live"
         assert db.scalars(select(ChangeLog)).all() == []
+    upgrade(path, "head")
+    with Session(engine) as db:
         result = getattr(service, create)(db, ChangeSet(db), "create", "new", "Keller")
         db.commit()
         assert result["name"] == "Keller"
