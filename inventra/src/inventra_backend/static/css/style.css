@@ -363,3 +363,9 @@ article[data-event-type] time {
   margin: 0.25rem 0;
   overflow-wrap: anywhere;
 }
+
+.stock-editor { margin: .4rem 0 1rem; }
+.stock-editor summary { cursor: pointer; color: var(--color-accent-dark); font-weight: 600; padding: .5rem 0; }
+.stock-editor form { padding: .75rem; background: var(--color-bg); border-radius: .6rem; }
+.stock-editor input[type=number] { width: 8rem; max-width: 100%; padding: .55rem; margin: .3rem; font: inherit; }
+.stock-editor form summary { color: var(--color-danger-dark); }
