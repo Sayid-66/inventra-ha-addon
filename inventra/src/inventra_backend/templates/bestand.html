@@ -2,12 +2,33 @@
 
 {% block title %}Bestandsübersicht – Inventra{% endblock %}
 
+
+{% macro editor(product, stock, kind, unit) %}
+  {% if edit_ticket is defined %}
+    <details class="stock-editor">
+      <summary>Bestand ändern</summary>
+      <form method="post" action="{{ ingress_url(request, 'bestand/korrektur') }}">
+        <input type="hidden" name="ticket" value="{{ edit_ticket(user, product, stock, kind) }}">
+        <label>Neue Menge ({{ unit }})
+          <input type="number" name="quantity" required min="1" max="100000000" step="1" value="{{ stock.quantity }}">
+        </label>
+        <button name="action" value="save">Speichern</button>
+        <details>
+          <summary>Bestand löschen</summary>
+          <p>{{ product.name }} · {{ stock.locationName }} · {{ stock.quantity }} {{ unit }} auf null setzen? Die Historie bleibt erhalten.</p>
+          <button type="submit" class="btn-danger" name="action" value="delete" formnovalidate>Löschen bestätigen</button>
+        </details>
+      </form>
+    </details>
+  {% endif %}
+{% endmacro %}
+
 {% block content %}
   <h1>Bestandsübersicht</h1>
 
   {% if products %}
     {% for product in products %}
-      <article class="card product-card">
+      <article class="card product-card" id="p-{{ product.productId }}">
         {% set image_src = web_image_src(request, product) if web_image_src is defined else
           (product.imageUrl if product.imageUrl and product.imageUrl.startswith(('http://', 'https://')) else none) %}
         {% if image_src %}
@@ -43,7 +64,7 @@
           <h3>STK nach Lagerort</h3>
           <ul class="stock-list">
             {% for stock in product.stkByLocation %}
-              <li>{{ stock.locationName }}: {{ stock.quantity }} STK</li>
+              <li>{{ stock.locationName }}: {{ stock.quantity }} STK{{ editor(product, stock, 'STK', 'STK') }}</li>
             {% endfor %}
           </ul>
         {% endif %}
@@ -52,7 +73,7 @@
           <h3>Inhalt nach Lagerort</h3>
           <ul class="stock-list">
             {% for stock in product.contentByLocation %}
-              <li>{{ stock.locationName }}: {{ stock.quantity }}{% if product.contentUnitLabel %} {{ product.contentUnitLabel }}{% endif %}</li>
+              <li>{{ stock.locationName }}: {{ stock.quantity }}{% if product.contentUnitLabel %} {{ product.contentUnitLabel }}{% endif %}{{ editor(product, stock, 'CONTENT', product.contentUnitLabel or 'Inhalt') }}</li>
             {% endfor %}
           </ul>
         {% endif %}
