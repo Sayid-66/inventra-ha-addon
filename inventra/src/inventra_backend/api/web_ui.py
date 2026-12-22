@@ -8,6 +8,7 @@ from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Resp
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from .stock_edit import edit_stock, edit_ticket
 from ..auth.ingress_identity import require_ingress_identity
 from ..db.base import get_db
 from ..db.models import BringWatchState, Device, Location
@@ -39,6 +40,9 @@ def dashboard(
     )
 
 
+router.add_api_route("/bestand/korrektur", edit_stock, methods=["POST"])
+
+
 @router.get("/bestand", response_class=HTMLResponse)
 def bestand(
     request: Request,
@@ -48,7 +52,7 @@ def bestand(
     return templates.TemplateResponse(
         request=request,
         name="bestand.html",
-        context={"products": list_current_stock(db)},
+        context={"products": list_current_stock(db), "edit_ticket": edit_ticket, "user": _user_id},
     )
 
 

@@ -1,0 +1,6 @@
+{% extends "base.html" %}
+{% block content %}
+  <h1>Bestand unverändert</h1>
+  <p role="alert">{{ message }}</p>
+  <a href="{{ ingress_url(request, 'bestand') }}">Zurück zum Bestand</a>
+{% endblock %}
